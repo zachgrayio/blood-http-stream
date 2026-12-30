@@ -1,0 +1,82 @@
+namespace http_stream
+
+/// A pull decoder for UTF-8 event streams. The caller chooses separate limits
+/// for a physical line and a joined data value, both in bytes.
+pub struct Events {
+    priv line: std.bytes.Bytes
+    priv payload: std.bytes.Bytes
+    priv data_seen: bool = false
+    priv first: bool = true
+    priv after_cr: bool = false
+    priv kind: str = ""
+    priv last_id: str = ""
+    priv delay: Option<u64> = .None
+    priv max_line: u64
+    priv max_event: u64
+}
+
+pub fn Events.new(max_line: u64 = 65536, max_event: u64 = 1048576) -> Events {
+    Events { line: std.bytes.Bytes.new(), payload: std.bytes.Bytes.new(), max_line, max_event }
+}
+
+pub fn Events.retry_ms(s: Events) -> Option<u64> { s.delay }
+pub fn Events.last_event_id(s: Events) -> str { s.last_id.clone() }
+
+priv fn complete_line(mut s: Events) -> Option<http.SseEvent> fails { Error } {
+    let bytes = s.line.view_of()
+    let start = if s.first && bytes.len >= 3 && std.bytes.eq(bytes[..3], [239u8,187,191]) { 3u64 } else { 0u64 }
+    s.first = false
+    let stop = std.bytes.find_byte(bytes, start, bytes.len, ':')
+    if start == bytes.len {
+        let kind = s.kind.clone()
+        s.kind = ""
+        if !s.data_seen { return .None }
+        let data = s.payload.to_str() ?? fail Error.Encoding
+        s.payload.clear()
+        s.data_seen = false
+        return .Some(http.SseEvent { event: if kind.is_empty() { "message" } else { kind }, data, id: s.last_id.clone(), retry: s.delay })
+    }
+    let at = if stop < bytes.len { stop+1 } else { stop }
+    if at < bytes.len && bytes[at] == ' ' { at += 1 }
+    let field = bytes[start..stop]
+    let value = bytes[at..]
+    if std.bytes.eq(field, b"data") {
+        if s.data_seen {
+            if s.payload.len() >= s.max_event { fail .EventLimit }
+            s.payload.push_byte(10)
+        }
+        if value.len > s.max_event - s.payload.len() { fail .EventLimit }
+        s.payload.push_bytes(value)
+        s.data_seen = true
+    } else if std.bytes.eq(field, b"event") {
+        s.kind = std.text.from_utf8_slice(value) ?? fail Error.Encoding
+    } else if std.bytes.eq(field, b"id") && std.bytes.find_byte(value, 0, value.len, 0) == value.len {
+        s.last_id = std.text.from_utf8_slice(value) ?? fail Error.Encoding
+    } else if std.bytes.eq(field, b"retry") && value.len > 0 {
+        for b in value { if b < '0' || b > '9' { return .None } }
+        let n = 0u64
+        if (try std.bytes.parse_u64(value, 10, mut n)).ok() is .Some(ms) { s.delay = .Some(ms) }
+    }
+    .None
+}
+
+/// Reads at most one complete event. Pass another slice with offset zero
+/// after exhausting the current one. Discard an incomplete event at EOF.
+pub fn Events.next(mut s: Events, src: [u8], mut offset: u64) -> Option<http.SseEvent> fails { Error } {
+    while offset < src.len {
+        let b = src[offset]
+        offset += 1
+        let skip = s.after_cr && b == 10
+        s.after_cr = b == 13
+        if skip { continue }
+        if b == 13 || b == 10 {
+            let event = complete_line(mut s)?
+            s.line.clear()
+            if event is .Some(_) { return event }
+        } else {
+            if s.line.len() >= s.max_line { fail .LineLimit }
+            s.line.push_byte(b)
+        }
+    }
+    .None
+}

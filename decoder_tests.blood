@@ -1,0 +1,66 @@
+namespace http_stream
+
+test "all splits across an interim reply, chunk extensions, trailers and next response" {
+    let frame = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;key=abc\r\none\r\n2\r\n!!\r\n0\r\nA: b\r\n\r\n"
+    let payload = frame.concat("HTTP/1.1 204 No Content\r\n\r\n")
+    let bytes: [u8] = payload
+    for i in 0..frame.len()+1 {
+        let d = Decoder.new(5)
+        let body = std.bytes.Bytes.new()
+        assert d.feed(bytes[0..i], mut body)? == i
+        assert d.feed(bytes[i..], mut body)? == frame.len()-i
+        assert d.done() && d.head() is .Some(h) && h.status == 200
+        assert body.to_str()? == "one!!"
+        d.finish()?
+    }
+}
+
+test "fixed and HEAD replies preserve trailing bytes" {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+    for skip in [true, false] {
+        let d = Decoder.new(3, skip)
+        let body = std.bytes.Bytes.new()
+        let n = d.feed(head.concat("abcnext"), mut body)?
+        assert n == head.len() + (if skip { 0 } else { 3 })
+        assert d.done() && body.len() == n - head.len()
+    }
+}
+
+test "body cap persists after draining output; partial frames cannot finish" {
+    let d = Decoder.new(3)
+    let out = std.bytes.Bytes.new()
+    let _ = d.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\naa\r\n", mut out)?
+    out.clear()
+    assert (try d.feed(b"2\r\nbb\r\n", mut out)).ok() is .None
+    let short = Decoder.new(100)
+    let _ = short.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na", mut out)?
+    assert (try short.finish()).ok() is .None
+    let close = Decoder.new(3)
+    let _ = close.feed(b"HTTP/1.0 200 OK\r\n\r\nbye", mut out)?
+    assert !close.done()
+    close.finish()?
+    assert close.done()
+}
+
+test "byte-at-a-time decoding allows the output buffer to be drained" {
+    let src: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhi!!\r\n0\r\n\r\n"
+    let d = Decoder.new(4)
+    let text = std.bytes.Bytes.new()
+    for i in 0..src.len {
+        let piece = std.bytes.Bytes.new()
+        assert d.feed(src[i..i+1], mut piece)? == 1
+        text.push_bytes(piece.view_of())
+    }
+    assert d.done() && text.to_str()? == "hi!!"
+}
+
+test "reject excessive framing and preserve upgraded bytes" {
+    let d = Decoder.new(0)
+    let body = std.bytes.Bytes.new()
+    let upgrade = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    assert d.feed(upgrade.concat("next"), mut body)? == upgrade.len() && d.done()
+    let small = Decoder.new(1, false, 8)
+    assert (try small.feed(b"HTTP/1.1 200", mut body)).ok() is .None
+    let many = Decoder.new(32)
+    assert (try many.feed("HTTP/1.1 100 Continue\r\n\r\n".repeat(17), mut body)).ok() is .None
+}

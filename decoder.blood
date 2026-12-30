@@ -1,0 +1,99 @@
+namespace http_stream
+
+@derive(Eq, Show, Copy)
+pub enum Error { HeaderLimit, InterimLimit, BodyLimit, InvalidHead, InvalidChunk, Truncated, LineLimit, EventLimit, Encoding }
+
+@derive(Copy)
+priv enum Stage { Headers, Fixed(u64), Chunked, Close, Done }
+
+/// One HTTP/1 reply. Discard on error, or after finish. The caller owns
+/// unconsumed bytes and can drain the output after each feed.
+pub struct Decoder {
+    priv pending: std.bytes.Bytes
+    priv stage: Stage = .Headers
+    priv chunks: http.ChunkedDecoder
+    priv head_only: bool
+    priv interim: u8 = 0
+    priv max_head: u64
+    priv budget: u64
+    priv response: Option<http.ReplyHead> = .None
+}
+
+pub fn Decoder.new(max_body: u64, head_only: bool = false, max_head: u64 = 65536) -> Decoder {
+    Decoder { pending: std.bytes.Bytes.new(), chunks: http.ChunkedDecoder.new(), budget: max_body, head_only, max_head }
+}
+
+pub fn Decoder.head(d: Decoder) -> Option<http.ReplyHead> { d.response.clone() }
+pub fn Decoder.done(d: Decoder) -> bool { d.stage is .Done }
+
+priv fn header_byte(mut d: Decoder, b: u8) fails { Error } {
+    if d.pending.len() >= d.max_head { fail .HeaderLimit }
+    d.pending.push_byte(b)
+    let n = d.pending.len()
+    if b != 10 || n < 4 || !std.bytes.eq(d.pending.view_of()[n-4..n], b"\r\n\r\n") { return }
+    let h = http.parse_reply_head(d.pending.view_of(), d.head_only) ?? fail Error.InvalidHead
+    if h.body_start != n { fail .InvalidHead }
+    d.pending.clear()
+    if h.status < 200 && h.status != 101 {
+        if d.interim >= 16 { fail .InterimLimit }
+        d.interim += 1
+        return
+    }
+    d.stage = if h.status == 101 || d.head_only { Stage.Done } else {
+        match h.framing {
+            .Empty => .Done
+            .Chunked => .Chunked
+            .UntilClose => .Close
+            .Sized { len } => {
+                if len > d.budget { fail .BodyLimit }
+                if len == 0 { .Done } else { .Fixed(len) }
+            }
+        }
+    }
+    d.response = .Some(move h)
+}
+
+/// Returns the consumed wire length, stopping before a pipelined reply or
+/// upgraded protocol. The budget counts decoded bytes, not chunk framing.
+pub fn Decoder.feed(mut d: Decoder, src: [u8], mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let pos = 0u64
+    while pos < src.len && d.stage is .Headers {
+        header_byte(mut d, src[pos])?
+        pos += 1
+    }
+    let input = src[pos..]
+    match d.stage {
+        .Headers | .Done => pos
+        .Fixed(left) => {
+            let take = std.num.min(left, input.len)
+            out.push_bytes(input[0..take])
+            d.stage = if take == left { Stage.Done } else { Stage.Fixed(left-take) }
+            pos + take
+        }
+        .Close => {
+            if input.len > d.budget { fail .BodyLimit }
+            out.push_bytes(input)
+            d.budget -= input.len
+            src.len
+        }
+        .Chunked => {
+            let start = out.len()
+            let used = d.chunks.feed_bounded(input, mut out, start.saturating_add(d.budget)) catch {
+                http.BodyTooLarge { .. } => fail Error.BodyLimit
+                _ => fail Error.InvalidChunk
+            }
+            let added = out.len() - start
+            if added > d.budget { fail .BodyLimit }
+            d.budget -= added
+            if d.chunks.is_done() { d.stage = .Done }
+            pos + used
+        }
+    }
+}
+
+/// Signal transport EOF. Only close-delimited bodies may end without an
+/// explicit boundary on the wire.
+pub fn Decoder.finish(mut d: Decoder) fails { Error } {
+    if d.stage is .Close { d.stage = .Done }
+    if !d.done() { fail .Truncated }
+}

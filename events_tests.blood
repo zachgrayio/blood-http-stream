@@ -1,0 +1,38 @@
+namespace http_stream
+
+test "split UTF-8, BOM, CRLF, comments, multi-line data and persistent reconnect fields" {
+    let stream = Events.new()
+    let wire: [u8] = "\u{feff}:note\rid: foo\r\nretry: 42\nevent: word\ndata: café\r\ndata: two\r\n\r\nretry: -1\nid: no\0\ndata:\n\n"
+    let seen = 0u64
+    for i in 0..wire.len {
+        let offset = 0u64
+        if stream.next(wire[i..i+1], mut offset)? is .Some(event) {
+            assert event.id == "foo" && event.retry == .Some(42)
+            if seen == 0 { assert event.event == "word" && event.data == "café\ntwo" }
+            else { assert event.event == "message" && event.data == "" }
+            seen += 1
+        }
+        assert offset == 1
+    }
+    assert seen == 2
+}
+
+test "event and line limits include inserted separators, not framing" {
+    let s = Events.new(6, 3)
+    let i = 0u64
+    assert s.next(b"data:a\ndata:b\n\n", mut i)? is .Some(e) && e.data == "a\nb"
+    i = 0
+    assert (try s.next(b"data:ab", mut i)).ok() is .None
+    let other = Events.new(6, 2)
+    i = 0
+    assert (try other.next(b"data:a\ndata:b\n\n", mut i)).ok() is .None
+}
+
+test "cursor resumes in one buffer and no dispatch at EOF" {
+    let s = Events.new()
+    let data = b"data:a\n\ndata:b\n\ndata:c\n"
+    let i = 0u64
+    assert s.next(data, mut i)? is .Some(a) && a.data == "a"
+    assert s.next(data, mut i)? is .Some(b) && b.data == "b"
+    assert s.next(data, mut i)? is .None
+}
