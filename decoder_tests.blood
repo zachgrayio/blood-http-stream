@@ -64,3 +64,12 @@ test "reject excessive framing and preserve upgraded bytes" {
     let many = Decoder.new(32)
     assert (try many.feed("HTTP/1.1 100 Continue\r\n\r\n".repeat(17), mut body)).ok() is .None
 }
+
+test "failed close-delimited decoder stays poisoned across finish and feed" {
+    let d = Decoder.new(3)
+    let out = std.bytes.Bytes.new()
+    assert (try d.feed(b"HTTP/1.0 200 OK\r\n\r\n1234", mut out)) is .Err(Error.BodyLimit)
+    assert (try d.finish()) is .Err(Error.BodyLimit)
+    assert (try d.feed(b"", mut out)) is .Err(Error.BodyLimit)
+    assert !d.done()
+}

@@ -13,6 +13,7 @@ pub struct Events {
     priv delay: Option<u64> = .None
     priv max_line: u64
     priv max_event: u64
+    priv failed: Option<Error> = .None
 }
 
 pub fn Events.new(max_line: u64 = 65536, max_event: u64 = 1048576) -> Events {
@@ -63,6 +64,7 @@ priv fn complete_line(mut s: Events) -> Option<http.SseEvent> fails { Error } {
 /// Reads at most one complete event. Pass another slice with offset zero
 /// after exhausting the current one. Discard an incomplete event at EOF.
 pub fn Events.next(mut s: Events, src: [u8], mut offset: u64) -> Option<http.SseEvent> fails { Error } {
+    if s.failed is .Some(err) { fail err }
     while offset < src.len {
         let b = src[offset]
         offset += 1
@@ -70,11 +72,11 @@ pub fn Events.next(mut s: Events, src: [u8], mut offset: u64) -> Option<http.Sse
         s.after_cr = b == 13
         if skip { continue }
         if b == 13 || b == 10 {
-            let event = complete_line(mut s)?
+            let event = complete_line(mut s) catch { err => { s.failed = .Some(err); fail err } }
             s.line.clear()
             if event is .Some(_) { return event }
         } else {
-            if s.line.len() >= s.max_line { fail .LineLimit }
+            if s.line.len() >= s.max_line { s.failed = .Some(.LineLimit); fail .LineLimit }
             s.line.push_byte(b)
         }
     }

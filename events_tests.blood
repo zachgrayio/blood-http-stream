@@ -36,3 +36,12 @@ test "cursor resumes in one buffer and no dispatch at EOF" {
     assert s.next(data, mut i)? is .Some(b) && b.data == "b"
     assert s.next(data, mut i)? is .None
 }
+
+test "failed event stream stays poisoned after encoding or limit error" {
+    let s = Events.new()
+    let i = 0u64
+    let bad: [u8; 9] = [100, 97, 116, 97, 58, 0xff, 10, 10, 10]
+    assert (try s.next(bad, mut i)) is .Err(Error.Encoding)
+    i = 0
+    assert (try s.next(b"data:ok\n\n", mut i)) is .Err(Error.Encoding)
+}
